@@ -1,0 +1,19 @@
+**First , the `.gitignore`**(so we do not accidentally push secretes to GitHub):
+Open `.gitignore` and add:
+
+#Dependencies
+node_modules/
+
+#Environment variables
+.env
+.env.local
+.env.*.local
+
+#build output
+dist/
+
+#IDE
+.idea/
+
+#Logs
+*.log
