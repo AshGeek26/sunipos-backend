@@ -27,6 +27,9 @@ export const Errors = {
   unauthorized: (message = "Unauthorized") =>
     new AppError("UNAUTHORIZED", 401, message),
 
+  forbidden: (message = "Forbidden") =>
+    new AppError("FORBIDDEN", 403, message),
+
   badRequest: (message: string, details?: unknown) =>
     new AppError("BAD_REQUEST", 400, message, details),
 

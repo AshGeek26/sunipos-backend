@@ -6,6 +6,9 @@ declare module "fastify" {
       id: string;
       email: string;
       role: string;
+      appRole: "owner" | "cashier";
+      ownerId?: string;
+      businessId?: string;
     };
     rawBody?: Buffer;
   }

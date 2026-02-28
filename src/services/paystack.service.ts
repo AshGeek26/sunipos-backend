@@ -33,6 +33,8 @@ export interface PaystackTransactionData {
   status: string;
   fees: number;
   paid_at: string;
+  gateway_response?: string;
+  message?: string;
   authorization: {
     channel: string;
   };

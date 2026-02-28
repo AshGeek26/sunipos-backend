@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import crypto from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, and } from "drizzle-orm";
 import { env } from "../config/env.js";
 import { db } from "../config/database.js";
 import { transactions } from "../db/schema.js";
@@ -65,6 +65,14 @@ async function processChargeSuccess(
   const reference = data.reference;
   if (!reference) return;
 
+  // Idempotency: only update pending transactions
+  const [existing] = await db
+    .select({ status: transactions.status })
+    .from(transactions)
+    .where(eq(transactions.paystackReference, reference));
+
+  if (!existing || existing.status !== "pending") return;
+
   // Calculate fee breakdown
   // Paystack takes 1.95% of total, platform takes 0.05% (via subaccount percentage_charge)
   const totalAmountPesewas = data.amount;
@@ -84,5 +92,10 @@ async function processChargeSuccess(
       customerEmail: data.customer?.email,
       paidAt: data.paid_at ? new Date(data.paid_at) : new Date(),
     })
-    .where(eq(transactions.paystackReference, reference));
+    .where(
+      and(
+        eq(transactions.paystackReference, reference),
+        eq(transactions.status, "pending"),
+      ),
+    );
 }

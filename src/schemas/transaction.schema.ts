@@ -12,8 +12,10 @@ export const transactionQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
   status: z.enum(["pending", "success", "failed"]).optional(),
+  staffId: z.string().uuid().optional(),
 });
 
 export const summaryQuerySchema = z.object({
   period: z.enum(["today", "week", "month", "all"]).default("today"),
+  staffId: z.string().uuid().optional(),
 });
