@@ -20,7 +20,7 @@ export async function updateOwnerProfile(
   userId: string,
   data: {
     fullName: string;
-    phone: string;
+    phone?: string | undefined;
   },
 ) {
   const [updated] = await db

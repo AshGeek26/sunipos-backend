@@ -1,15 +1,17 @@
 import type { FastifyInstance } from "fastify";
-import { and, eq, gte, desc, count, sum } from "drizzle-orm";
+import { and, eq, gte, desc, count, sum, sql } from "drizzle-orm";
 import { authenticate } from "../plugins/auth.js";
 import { requireCashier } from "../plugins/guards.js";
 import { validateBody } from "../utils/validation.js";
-import { Errors } from "../utils/errors.js";
-import { chargeSchema, transactionQuerySchema, summaryQuerySchema } from "../schemas/transaction.schema.js";
+import { AppError, Errors } from "../utils/errors.js";
+import { chargeSchema, submitOtpSchema, transactionQuerySchema, summaryQuerySchema } from "../schemas/transaction.schema.js";
 import { getStaffByUserId } from "../services/staff.service.js";
-import { chargeMobileMoney, verifyTransaction } from "../services/paystack.service.js";
+import { chargeMobileMoney, submitChargeOtp, verifyTransaction, resolveAccount } from "../services/paystack.service.js";
+import { reconcileStaffPendingTransactions } from "../services/transaction-reconcile.service.js";
 import { db } from "../config/database.js";
 import { transactions } from "../db/schema.js";
 import { getDateFilter } from "../utils/date.js";
+import { CHARGE_TIMEOUT_MS } from "../config/charge.js";
 import crypto from "node:crypto";
 
 export async function cashierRoutes(app: FastifyInstance) {
@@ -30,6 +32,21 @@ export async function cashierRoutes(app: FastifyInstance) {
         },
       },
     };
+  });
+
+  // GET /cashier/resolve-account?accountNumber=X&bankCode=Y
+  app.get("/resolve-account", async (request) => {
+    const { accountNumber, bankCode } = request.query as {
+      accountNumber?: string;
+      bankCode?: string;
+    };
+
+    if (!accountNumber || !bankCode) {
+      throw Errors.badRequest("accountNumber and bankCode are required");
+    }
+
+    const resolved = await resolveAccount(accountNumber, bankCode);
+    return { data: { accountName: resolved.account_name } };
   });
 
   // POST /cashier/transactions/charge
@@ -56,6 +73,7 @@ export async function cashierRoutes(app: FastifyInstance) {
         currency: "GHS",
         provider: data.provider,
         customerPhone: data.customerPhone,
+        customerName: data.customerName ?? null,
         status: "pending",
       })
       .returning();
@@ -65,6 +83,7 @@ export async function cashierRoutes(app: FastifyInstance) {
         email: `${staff.id}@sunipos.app`,
         amount: amountPesewas,
         currency: "GHS",
+        reference,
         mobile_money: {
           phone: data.customerPhone,
           provider: data.provider,
@@ -72,12 +91,30 @@ export async function cashierRoutes(app: FastifyInstance) {
         subaccount: business.paystackSubaccountCode,
       });
 
+      const effectiveReference = chargeResult.reference || reference;
+      request.log.debug(
+        {
+          transactionId: transaction!.id,
+          localReference: reference,
+          paystackReturnedReference: chargeResult.reference,
+          effectiveReference,
+        },
+        "Charge reference reconciliation",
+      );
+      if (effectiveReference !== reference) {
+        await db
+          .update(transactions)
+          .set({ paystackReference: effectiveReference })
+          .where(eq(transactions.id, transaction!.id));
+      }
+
       return {
         data: {
           transactionId: transaction!.id,
-          reference,
+          reference: effectiveReference,
           status: chargeResult.status,
-          displayText: chargeResult.display_text,
+          displayText: chargeResult.display_text ?? "",
+          requiresOtp: chargeResult.status === "send_otp",
         },
       };
     } catch (err) {
@@ -108,6 +145,7 @@ export async function cashierRoutes(app: FastifyInstance) {
 
     const { page, limit, status } = query.data;
     const { staff } = await getStaffByUserId(request.user.id);
+    await reconcileStaffPendingTransactions(staff.id);
 
     const conditions = [eq(transactions.staffId, staff.id)];
     if (status) {
@@ -156,23 +194,24 @@ export async function cashierRoutes(app: FastifyInstance) {
 
     const { period } = query.data;
     const { staff } = await getStaffByUserId(request.user.id);
+    await reconcileStaffPendingTransactions(staff.id);
 
     const dateFilter = getDateFilter(period);
 
-    const conditions = [
-      eq(transactions.staffId, staff.id),
-      eq(transactions.status, "success"),
-    ];
+    const conditions = [eq(transactions.staffId, staff.id)];
     if (dateFilter) {
       conditions.push(gte(transactions.createdAt, dateFilter));
     }
 
     const [result] = await db
       .select({
-        totalAmount: sum(transactions.amountPesewas),
         totalCount: count(),
-        totalFees: sum(transactions.paystackFeesPesewas),
-        totalSettlement: sum(transactions.merchantSettlementPesewas),
+        successCount: sql<number>`count(*) filter (where ${transactions.status} = 'success')`.as("success_count"),
+        pendingCount: sql<number>`count(*) filter (where ${transactions.status} = 'pending')`.as("pending_count"),
+        failedCount: sql<number>`count(*) filter (where ${transactions.status} = 'failed')`.as("failed_count"),
+        totalAmount: sql<string>`coalesce(sum(${transactions.amountPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_amount"),
+        totalFees: sql<string>`coalesce(sum(${transactions.paystackFeesPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_fees"),
+        totalSettlement: sql<string>`coalesce(sum(${transactions.merchantSettlementPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_settlement"),
       })
       .from(transactions)
       .where(and(...conditions));
@@ -180,8 +219,11 @@ export async function cashierRoutes(app: FastifyInstance) {
     return {
       data: {
         period,
-        totalAmountPesewas: Number(result?.totalAmount ?? 0),
         transactionCount: result?.totalCount ?? 0,
+        successCount: Number(result?.successCount ?? 0),
+        pendingCount: Number(result?.pendingCount ?? 0),
+        failedCount: Number(result?.failedCount ?? 0),
+        totalAmountPesewas: Number(result?.totalAmount ?? 0),
         totalFeesPesewas: Number(result?.totalFees ?? 0),
         totalSettlementPesewas: Number(result?.totalSettlement ?? 0),
       },
@@ -190,6 +232,49 @@ export async function cashierRoutes(app: FastifyInstance) {
 
   // POST /cashier/transactions/:txnId/verify
   // Client polls this for pending MoMo transactions (Paystack has no charge.failed webhook)
+  app.post("/transactions/:txnId/submit-otp", async (request, reply) => {
+    const { txnId } = request.params as { txnId: string };
+    const data = validateBody(request.body, submitOtpSchema, reply);
+    if (!data) return;
+
+    const { staff } = await getStaffByUserId(request.user.id);
+    const [transaction] = await db
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, txnId), eq(transactions.staffId, staff.id)));
+
+    if (!transaction) {
+      throw Errors.notFound("Transaction not found");
+    }
+
+    if (transaction.status !== "pending") {
+      throw Errors.badRequest("Only pending transactions can accept OTP");
+    }
+
+    const otpResult = await submitChargeOtp({
+      reference: transaction.paystackReference,
+      otp: data.otp,
+    });
+
+    const effectiveReference = otpResult.reference || transaction.paystackReference;
+    if (effectiveReference !== transaction.paystackReference) {
+      await db
+        .update(transactions)
+        .set({ paystackReference: effectiveReference })
+        .where(eq(transactions.id, transaction.id));
+    }
+
+    return {
+      data: {
+        transactionId: transaction.id,
+        reference: effectiveReference,
+        status: otpResult.status,
+        displayText: otpResult.display_text ?? "",
+        requiresOtp: otpResult.status === "send_otp",
+      },
+    };
+  });
+
   app.post("/transactions/:txnId/verify", async (request) => {
     const { txnId } = request.params as { txnId: string };
     const { staff } = await getStaffByUserId(request.user.id);
@@ -209,7 +294,28 @@ export async function cashierRoutes(app: FastifyInstance) {
       return { data: transaction };
     }
 
-    const paystackData = await verifyTransaction(transaction.paystackReference);
+    let paystackData: Awaited<ReturnType<typeof verifyTransaction>>;
+    try {
+      paystackData = await verifyTransaction(transaction.paystackReference);
+    } catch (err) {
+      if (err instanceof AppError && err.code === "EXTERNAL_SERVICE_ERROR") {
+        const details = err.details as { code?: string } | undefined;
+        if (details?.code === "transaction_not_found") {
+          const [updated] = await db
+            .update(transactions)
+            .set({
+              status: "failed",
+              failureReason: "Transaction reference not found on Paystack",
+            })
+            .where(
+              and(eq(transactions.id, txnId), eq(transactions.status, "pending")),
+            )
+            .returning();
+          return { data: updated ?? transaction };
+        }
+      }
+      throw err;
+    }
 
     if (paystackData.status === "success") {
       const totalAmountPesewas = paystackData.amount;
@@ -246,6 +352,26 @@ export async function cashierRoutes(app: FastifyInstance) {
         })
         .where(
           and(eq(transactions.id, txnId), eq(transactions.status, "pending")),
+        )
+        .returning();
+
+      return { data: updated ?? transaction };
+    }
+
+    // Still pending at Paystack — check if timed out (3 minutes)
+    const ageMs = Date.now() - new Date(transaction.createdAt).getTime();
+    if (ageMs > CHARGE_TIMEOUT_MS) {
+      const [updated] = await db
+        .update(transactions)
+        .set({
+          status: "failed",
+          failureReason: "Payment request timed out",
+        })
+        .where(
+          and(
+            eq(transactions.id, txnId),
+            eq(transactions.status, "pending"),
+          ),
         )
         .returning();
 

@@ -1,9 +1,9 @@
 import type { FastifyInstance } from "fastify";
-import { and, eq, gte, desc, count, sum } from "drizzle-orm";
+import { and, eq, gte, desc, count, sum, sql, isNull } from "drizzle-orm";
 import { authenticate } from "../plugins/auth.js";
 import { requireOwner } from "../plugins/guards.js";
 import { validateBody } from "../utils/validation.js";
-import { Errors } from "../utils/errors.js";
+import { AppError, Errors } from "../utils/errors.js";
 import {
   createBusinessSchema,
   updateBusinessSchema,
@@ -15,6 +15,7 @@ import {
 } from "../schemas/merchant.schema.js";
 import {
   chargeSchema,
+  submitOtpSchema,
   transactionQuerySchema,
   summaryQuerySchema,
 } from "../schemas/transaction.schema.js";
@@ -42,11 +43,14 @@ import {
   createSubaccount,
   updatePaystackSubaccount,
   chargeMobileMoney,
+  submitChargeOtp,
   verifyTransaction,
 } from "../services/paystack.service.js";
+import { reconcileMerchantPendingTransactions } from "../services/transaction-reconcile.service.js";
 import { db } from "../config/database.js";
 import { transactions } from "../db/schema.js";
 import { getDateFilter } from "../utils/date.js";
+import { CHARGE_TIMEOUT_MS } from "../config/charge.js";
 import crypto from "node:crypto";
 
 export async function businessRoutes(app: FastifyInstance) {
@@ -73,6 +77,21 @@ export async function businessRoutes(app: FastifyInstance) {
 
     const business = await createBusiness(owner.id, data);
     return { data: business };
+  });
+
+  // GET /businesses/resolve-account?accountNumber=X&bankCode=Y
+  app.get("/resolve-account", async (request) => {
+    const { accountNumber, bankCode } = request.query as {
+      accountNumber?: string;
+      bankCode?: string;
+    };
+
+    if (!accountNumber || !bankCode) {
+      throw Errors.badRequest("accountNumber and bankCode are required");
+    }
+
+    const resolved = await resolveAccount(accountNumber, bankCode);
+    return { data: { accountName: resolved.account_name } };
   });
 
   // GET /businesses/settlement-accounts
@@ -114,10 +133,21 @@ export async function businessRoutes(app: FastifyInstance) {
       throw Errors.badRequest("Business is not ready for payment setup");
     }
 
-    const resolved = await resolveAccount(data.accountNumber, data.bankCode);
+    // Try to resolve account name from Paystack; fall back to user-provided name
+    let accountName = data.businessName;
+    try {
+      const resolved = await resolveAccount(data.accountNumber, data.bankCode);
+      accountName = resolved.account_name;
+    } catch {
+      // Resolve may fail in test mode (daily limit) or for invalid accounts.
+      // Use the user-provided name as fallback.
+    }
 
+    // Always use the merchant's canonical business name for Paystack subaccounts.
+    // The incoming payment-setup "businessName" field is used as account-holder
+    // name for settlement details in our DB.
     const subaccount = await createSubaccount({
-      business_name: data.businessName,
+      business_name: business.businessName ?? data.businessName,
       settlement_bank: data.bankCode,
       account_number: data.accountNumber,
       percentage_charge: 0.05,
@@ -127,7 +157,7 @@ export async function businessRoutes(app: FastifyInstance) {
       paystackSubaccountCode: subaccount.subaccount_code,
       settlementBankCode: data.bankCode,
       settlementAccountNumber: data.accountNumber,
-      settlementAccountName: resolved.account_name,
+      settlementAccountName: accountName,
     });
 
     return { data: updated };
@@ -153,7 +183,14 @@ export async function businessRoutes(app: FastifyInstance) {
       throw Errors.badRequest("Bank code and account number are required");
     }
 
-    const resolved = await resolveAccount(accountNumber, bankCode);
+    // Try to resolve account name; fall back to existing name
+    let accountName = business.settlementAccountName ?? "";
+    try {
+      const resolved = await resolveAccount(accountNumber, bankCode);
+      accountName = resolved.account_name;
+    } catch {
+      // Resolve may fail in test mode (daily limit) or for invalid accounts.
+    }
 
     await updatePaystackSubaccount(business.paystackSubaccountCode, {
       settlement_bank: bankCode,
@@ -163,7 +200,7 @@ export async function businessRoutes(app: FastifyInstance) {
     const updated = await updateBusinessSettlement(id, owner.id, {
       settlementBankCode: bankCode,
       settlementAccountNumber: accountNumber,
-      settlementAccountName: resolved.account_name,
+      settlementAccountName: accountName,
     });
 
     return { data: updated };
@@ -252,15 +289,17 @@ export async function businessRoutes(app: FastifyInstance) {
         currency: "GHS",
         provider: data.provider,
         customerPhone: data.customerPhone,
+        customerName: data.customerName ?? null,
         status: "pending",
       })
       .returning();
 
     try {
       const chargeResult = await chargeMobileMoney({
-        email: owner.email ?? `${owner.id}@sunipos.app`,
+        email: `${owner.id}@sunipos.app`,
         amount: amountPesewas,
         currency: "GHS",
+        reference,
         mobile_money: {
           phone: data.customerPhone,
           provider: data.provider,
@@ -268,12 +307,30 @@ export async function businessRoutes(app: FastifyInstance) {
         subaccount: business.paystackSubaccountCode,
       });
 
+      const effectiveReference = chargeResult.reference || reference;
+      request.log.debug(
+        {
+          transactionId: transaction!.id,
+          localReference: reference,
+          paystackReturnedReference: chargeResult.reference,
+          effectiveReference,
+        },
+        "Charge reference reconciliation",
+      );
+      if (effectiveReference !== reference) {
+        await db
+          .update(transactions)
+          .set({ paystackReference: effectiveReference })
+          .where(eq(transactions.id, transaction!.id));
+      }
+
       return {
         data: {
           transactionId: transaction!.id,
-          reference,
+          reference: effectiveReference,
           status: chargeResult.status,
-          displayText: chargeResult.display_text,
+          displayText: chargeResult.display_text ?? "",
+          requiresOtp: chargeResult.status === "send_otp",
         },
       };
     } catch (err) {
@@ -303,15 +360,18 @@ export async function businessRoutes(app: FastifyInstance) {
       });
     }
 
-    const { page, limit, status, staffId } = query.data;
+    const { page, limit, status, staffId, ownerOnly } = query.data;
     const owner = await getOwnerByUserId(request.user.id);
     await getBusinessById(id, owner.id); // ownership check
+    await reconcileMerchantPendingTransactions(id);
 
     const conditions = [eq(transactions.merchantId, id)];
     if (status) {
       conditions.push(eq(transactions.status, status));
     }
-    if (staffId) {
+    if (ownerOnly) {
+      conditions.push(isNull(transactions.staffId));
+    } else if (staffId) {
       conditions.push(eq(transactions.staffId, staffId));
     }
 
@@ -356,29 +416,32 @@ export async function businessRoutes(app: FastifyInstance) {
       });
     }
 
-    const { period, staffId } = query.data;
+    const { period, staffId, ownerOnly } = query.data;
     const owner = await getOwnerByUserId(request.user.id);
     await getBusinessById(id, owner.id); // ownership check
+    await reconcileMerchantPendingTransactions(id);
 
     const dateFilter = getDateFilter(period);
 
-    const conditions = [
-      eq(transactions.merchantId, id),
-      eq(transactions.status, "success"),
-    ];
+    const conditions = [eq(transactions.merchantId, id)];
     if (dateFilter) {
       conditions.push(gte(transactions.createdAt, dateFilter));
     }
-    if (staffId) {
+    if (ownerOnly) {
+      conditions.push(isNull(transactions.staffId));
+    } else if (staffId) {
       conditions.push(eq(transactions.staffId, staffId));
     }
 
     const [result] = await db
       .select({
-        totalAmount: sum(transactions.amountPesewas),
         totalCount: count(),
-        totalFees: sum(transactions.paystackFeesPesewas),
-        totalSettlement: sum(transactions.merchantSettlementPesewas),
+        successCount: sql<number>`count(*) filter (where ${transactions.status} = 'success')`.as("success_count"),
+        pendingCount: sql<number>`count(*) filter (where ${transactions.status} = 'pending')`.as("pending_count"),
+        failedCount: sql<number>`count(*) filter (where ${transactions.status} = 'failed')`.as("failed_count"),
+        totalAmount: sql<string>`coalesce(sum(${transactions.amountPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_amount"),
+        totalFees: sql<string>`coalesce(sum(${transactions.paystackFeesPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_fees"),
+        totalSettlement: sql<string>`coalesce(sum(${transactions.merchantSettlementPesewas}) filter (where ${transactions.status} = 'success'), 0)`.as("total_settlement"),
       })
       .from(transactions)
       .where(and(...conditions));
@@ -386,8 +449,11 @@ export async function businessRoutes(app: FastifyInstance) {
     return {
       data: {
         period,
-        totalAmountPesewas: Number(result?.totalAmount ?? 0),
         transactionCount: result?.totalCount ?? 0,
+        successCount: Number(result?.successCount ?? 0),
+        pendingCount: Number(result?.pendingCount ?? 0),
+        failedCount: Number(result?.failedCount ?? 0),
+        totalAmountPesewas: Number(result?.totalAmount ?? 0),
         totalFeesPesewas: Number(result?.totalFees ?? 0),
         totalSettlementPesewas: Number(result?.totalSettlement ?? 0),
       },
@@ -399,6 +465,7 @@ export async function businessRoutes(app: FastifyInstance) {
     const { id, txnId } = request.params as { id: string; txnId: string };
     const owner = await getOwnerByUserId(request.user.id);
     await getBusinessById(id, owner.id); // ownership check
+    await reconcileMerchantPendingTransactions(id, 10);
 
     const [transaction] = await db
       .select()
@@ -416,6 +483,51 @@ export async function businessRoutes(app: FastifyInstance) {
 
   // POST /businesses/:id/transactions/:txnId/verify
   // Client polls this for pending MoMo transactions (Paystack has no charge.failed webhook)
+  app.post("/:id/transactions/:txnId/submit-otp", async (request, reply) => {
+    const { id, txnId } = request.params as { id: string; txnId: string };
+    const data = validateBody(request.body, submitOtpSchema, reply);
+    if (!data) return;
+
+    const owner = await getOwnerByUserId(request.user.id);
+    await getBusinessById(id, owner.id);
+
+    const [transaction] = await db
+      .select()
+      .from(transactions)
+      .where(and(eq(transactions.id, txnId), eq(transactions.merchantId, id)));
+
+    if (!transaction) {
+      throw Errors.notFound("Transaction not found");
+    }
+
+    if (transaction.status !== "pending") {
+      throw Errors.badRequest("Only pending transactions can accept OTP");
+    }
+
+    const otpResult = await submitChargeOtp({
+      reference: transaction.paystackReference,
+      otp: data.otp,
+    });
+
+    const effectiveReference = otpResult.reference || transaction.paystackReference;
+    if (effectiveReference !== transaction.paystackReference) {
+      await db
+        .update(transactions)
+        .set({ paystackReference: effectiveReference })
+        .where(eq(transactions.id, transaction.id));
+    }
+
+    return {
+      data: {
+        transactionId: transaction.id,
+        reference: effectiveReference,
+        status: otpResult.status,
+        displayText: otpResult.display_text ?? "",
+        requiresOtp: otpResult.status === "send_otp",
+      },
+    };
+  });
+
   app.post("/:id/transactions/:txnId/verify", async (request) => {
     const { id, txnId } = request.params as { id: string; txnId: string };
     const owner = await getOwnerByUserId(request.user.id);
@@ -438,7 +550,31 @@ export async function businessRoutes(app: FastifyInstance) {
     }
 
     // Verify with Paystack
-    const paystackData = await verifyTransaction(transaction.paystackReference);
+    let paystackData: Awaited<ReturnType<typeof verifyTransaction>>;
+    try {
+      paystackData = await verifyTransaction(transaction.paystackReference);
+    } catch (err) {
+      if (err instanceof AppError && err.code === "EXTERNAL_SERVICE_ERROR") {
+        const details = err.details as { code?: string } | undefined;
+        if (details?.code === "transaction_not_found") {
+          const [updated] = await db
+            .update(transactions)
+            .set({
+              status: "failed",
+              failureReason: "Transaction reference not found on Paystack",
+            })
+            .where(
+              and(
+                eq(transactions.id, txnId),
+                eq(transactions.status, "pending"),
+              ),
+            )
+            .returning();
+          return { data: updated ?? transaction };
+        }
+      }
+      throw err;
+    }
 
     if (paystackData.status === "success") {
       const totalAmountPesewas = paystackData.amount;
@@ -487,7 +623,26 @@ export async function businessRoutes(app: FastifyInstance) {
       return { data: updated ?? transaction };
     }
 
-    // Still pending at Paystack
+    // Still pending at Paystack — check if timed out (3 minutes)
+    const ageMs = Date.now() - new Date(transaction.createdAt).getTime();
+    if (ageMs > CHARGE_TIMEOUT_MS) {
+      const [updated] = await db
+        .update(transactions)
+        .set({
+          status: "failed",
+          failureReason: "Payment request timed out",
+        })
+        .where(
+          and(
+            eq(transactions.id, txnId),
+            eq(transactions.status, "pending"),
+          ),
+        )
+        .returning();
+
+      return { data: updated ?? transaction };
+    }
+
     return { data: transaction };
   });
 }

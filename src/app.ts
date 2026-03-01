@@ -1,12 +1,13 @@
 import Fastify, { type FastifyError } from "fastify";
 import cors from "@fastify/cors";
 import rateLimit from "@fastify/rate-limit";
+import { env } from "./config/env.js";
 import { AppError } from "./utils/errors.js";
 import { registerRoutes } from "./routes/index.js";
 
 export async function buildApp() {
   const app = Fastify({
-    logger: true,
+    logger: { level: env.LOG_LEVEL },
     bodyLimit: 10 * 1024 * 1024, // 10MB
   });
 
@@ -17,7 +18,8 @@ export async function buildApp() {
     (req, body, done) => {
       (req as unknown as { rawBody: Buffer }).rawBody = body as Buffer;
       try {
-        const json: unknown = JSON.parse((body as Buffer).toString());
+        const text = (body as Buffer).toString();
+        const json: unknown = text ? JSON.parse(text) : {};
         done(null, json);
       } catch (err) {
         done(err as Error, undefined);

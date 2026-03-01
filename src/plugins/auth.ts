@@ -1,5 +1,5 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
-import jwt, { JsonWebTokenError } from "jsonwebtoken";
+import * as jose from "jose";
 import { env } from "../config/env.js";
 import { Errors } from "../utils/errors.js";
 
@@ -13,6 +13,10 @@ interface JwtPayload {
     business_id?: string;
   };
 }
+
+const JWKS = jose.createRemoteJWKSet(
+  new URL(`${env.SUPABASE_URL}/auth/v1/.well-known/jwks.json`),
+);
 
 export async function authenticate(
   request: FastifyRequest,
@@ -28,9 +32,17 @@ export async function authenticate(
 
   let decoded: JwtPayload;
   try {
-    decoded = jwt.verify(token, env.SUPABASE_JWT_SECRET) as JwtPayload;
+    const { payload } = await jose.jwtVerify(token, JWKS, {
+      issuer: `${env.SUPABASE_URL}/auth/v1`,
+    });
+    decoded = payload as unknown as JwtPayload;
   } catch (err) {
-    if (err instanceof JsonWebTokenError) {
+    if (
+      err instanceof jose.errors.JWSSignatureVerificationFailed ||
+      err instanceof jose.errors.JWTExpired ||
+      err instanceof jose.errors.JWTClaimValidationFailed ||
+      err instanceof jose.errors.JWKSNoMatchingKey
+    ) {
       throw Errors.unauthorized("Invalid or expired token");
     }
     throw err;

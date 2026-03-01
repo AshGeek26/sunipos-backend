@@ -51,7 +51,13 @@ export interface PaystackTransactionData {
 interface ChargeResponse {
   reference: string;
   status: string;
-  display_text: string;
+  display_text?: string;
+}
+
+interface SubmitOtpResponse {
+  reference: string;
+  status: string;
+  display_text?: string;
 }
 
 async function paystackFetch<T>(
@@ -76,10 +82,38 @@ async function paystackFetch<T>(
   return json;
 }
 
+const isTestMode = env.PAYSTACK_SECRET_KEY.startsWith("sk_test_");
+
 export async function resolveAccount(
   accountNumber: string,
   bankCode: string,
 ): Promise<ResolvedAccount> {
+  // In test mode, Paystack limits real resolves to 3/day.
+  // Use test bank code "001" to always get a response, then
+  // try the real code if it fails.
+  if (isTestMode) {
+    try {
+      const params = new URLSearchParams({
+        account_number: accountNumber,
+        bank_code: bankCode,
+      });
+      const res = await paystackFetch<ResolvedAccount>(
+        `/bank/resolve?${params.toString()}`,
+      );
+      return res.data;
+    } catch {
+      // Daily limit hit — fall back to test bank code
+      const params = new URLSearchParams({
+        account_number: accountNumber,
+        bank_code: "001",
+      });
+      const res = await paystackFetch<ResolvedAccount>(
+        `/bank/resolve?${params.toString()}`,
+      );
+      return res.data;
+    }
+  }
+
   const params = new URLSearchParams({
     account_number: accountNumber,
     bank_code: bankCode,
@@ -127,6 +161,7 @@ export async function chargeMobileMoney(params: {
   email: string;
   amount: number; // in pesewas
   currency: string;
+  reference: string;
   mobile_money: {
     phone: string;
     provider: string;
@@ -139,6 +174,17 @@ export async function chargeMobileMoney(params: {
       ...params,
       bearer: "subaccount",
     }),
+  });
+  return res.data;
+}
+
+export async function submitChargeOtp(params: {
+  reference: string;
+  otp: string;
+}): Promise<SubmitOtpResponse> {
+  const res = await paystackFetch<SubmitOtpResponse>("/charge/submit_otp", {
+    method: "POST",
+    body: JSON.stringify(params),
   });
   return res.data;
 }

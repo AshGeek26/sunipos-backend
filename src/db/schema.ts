@@ -131,6 +131,7 @@ export const transactions = pgTable(
     failureReason: text("failure_reason"),
     customerEmail: text("customer_email"),
     customerPhone: text("customer_phone"),
+    customerName: text("customer_name"),
     paystackFeesPesewas: integer("paystack_fees_pesewas"),
     platformFeesPesewas: integer("platform_fees_pesewas"),
     merchantSettlementPesewas: integer("merchant_settlement_pesewas"),

@@ -7,7 +7,7 @@ const ghanaCardRegex = /^GHA-\d{9}-\d$/;
 
 export const updateOwnerProfileSchema = z.object({
   fullName: z.string().min(2).max(100),
-  phone: z.string().regex(ghanaPhoneRegex, "Invalid Ghana phone number"),
+  phone: z.string().regex(ghanaPhoneRegex, "Invalid Ghana phone number").optional(),
 });
 
 export const verifyIdentitySchema = z.object({
