@@ -43,6 +43,8 @@ import {
   createSubaccount,
   updatePaystackSubaccount,
   chargeMobileMoney,
+  isTerminalChargeStatus,
+  checkPendingCharge,
   submitChargeOtp,
   verifyTransaction,
 } from "../services/paystack.service.js";
@@ -324,6 +326,18 @@ export async function businessRoutes(app: FastifyInstance) {
           .where(eq(transactions.id, transaction!.id));
       }
 
+      if (isTerminalChargeStatus(chargeResult.status)) {
+        await db
+          .update(transactions)
+          .set({
+            status: "failed",
+            failureReason:
+              chargeResult.display_text?.trim() ||
+              `Charge ${chargeResult.status}`,
+          })
+          .where(eq(transactions.id, transaction!.id));
+      }
+
       return {
         data: {
           transactionId: transaction!.id,
@@ -360,12 +374,16 @@ export async function businessRoutes(app: FastifyInstance) {
       });
     }
 
-    const { page, limit, status, staffId, ownerOnly } = query.data;
+    const { page, limit, period, status, staffId, ownerOnly } = query.data;
     const owner = await getOwnerByUserId(request.user.id);
     await getBusinessById(id, owner.id); // ownership check
     await reconcileMerchantPendingTransactions(id);
+    const dateFilter = getDateFilter(period);
 
     const conditions = [eq(transactions.merchantId, id)];
+    if (dateFilter) {
+      conditions.push(gte(transactions.createdAt, dateFilter));
+    }
     if (status) {
       conditions.push(eq(transactions.status, status));
     }
@@ -549,10 +567,10 @@ export async function businessRoutes(app: FastifyInstance) {
       return { data: transaction };
     }
 
-    // Verify with Paystack
-    let paystackData: Awaited<ReturnType<typeof verifyTransaction>>;
+    // Check pending charge state with Paystack first
+    let chargeState: Awaited<ReturnType<typeof checkPendingCharge>>;
     try {
-      paystackData = await verifyTransaction(transaction.paystackReference);
+      chargeState = await checkPendingCharge(transaction.paystackReference);
     } catch (err) {
       if (err instanceof AppError && err.code === "EXTERNAL_SERVICE_ERROR") {
         const details = err.details as { code?: string } | undefined;
@@ -561,7 +579,7 @@ export async function businessRoutes(app: FastifyInstance) {
             .update(transactions)
             .set({
               status: "failed",
-              failureReason: "Transaction reference not found on Paystack",
+              failureReason: "Payment request was not found on the provider",
             })
             .where(
               and(
@@ -576,7 +594,8 @@ export async function businessRoutes(app: FastifyInstance) {
       throw err;
     }
 
-    if (paystackData.status === "success") {
+    if (chargeState.status === "success") {
+      const paystackData = await verifyTransaction(transaction.paystackReference);
       const totalAmountPesewas = paystackData.amount;
       const paystackFeesPesewas = paystackData.fees ?? Math.round(totalAmountPesewas * 0.0195);
       const platformFeesPesewas = Math.round(totalAmountPesewas * 0.0005);
@@ -605,12 +624,20 @@ export async function businessRoutes(app: FastifyInstance) {
       return { data: updated ?? transaction };
     }
 
-    if (paystackData.status === "failed" || paystackData.status === "abandoned" || paystackData.status === "timeout") {
+    if (
+      chargeState.status === "failed" ||
+      chargeState.status === "abandoned" ||
+      chargeState.status === "timeout"
+    ) {
       const [updated] = await db
         .update(transactions)
         .set({
           status: "failed",
-          failureReason: paystackData.gateway_response ?? paystackData.status,
+          failureReason:
+            chargeState.gateway_response ??
+            chargeState.display_text ??
+            chargeState.message ??
+            chargeState.status,
         })
         .where(
           and(

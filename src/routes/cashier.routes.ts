@@ -6,7 +6,7 @@ import { validateBody } from "../utils/validation.js";
 import { AppError, Errors } from "../utils/errors.js";
 import { chargeSchema, submitOtpSchema, transactionQuerySchema, summaryQuerySchema } from "../schemas/transaction.schema.js";
 import { getStaffByUserId } from "../services/staff.service.js";
-import { chargeMobileMoney, submitChargeOtp, verifyTransaction, resolveAccount } from "../services/paystack.service.js";
+import { chargeMobileMoney, submitChargeOtp, verifyTransaction, resolveAccount, isTerminalChargeStatus, checkPendingCharge } from "../services/paystack.service.js";
 import { reconcileStaffPendingTransactions } from "../services/transaction-reconcile.service.js";
 import { db } from "../config/database.js";
 import { transactions } from "../db/schema.js";
@@ -108,6 +108,18 @@ export async function cashierRoutes(app: FastifyInstance) {
           .where(eq(transactions.id, transaction!.id));
       }
 
+      if (isTerminalChargeStatus(chargeResult.status)) {
+        await db
+          .update(transactions)
+          .set({
+            status: "failed",
+            failureReason:
+              chargeResult.display_text?.trim() ||
+              `Charge ${chargeResult.status}`,
+          })
+          .where(eq(transactions.id, transaction!.id));
+      }
+
       return {
         data: {
           transactionId: transaction!.id,
@@ -143,11 +155,15 @@ export async function cashierRoutes(app: FastifyInstance) {
       });
     }
 
-    const { page, limit, status } = query.data;
+    const { page, limit, period, status } = query.data;
     const { staff } = await getStaffByUserId(request.user.id);
     await reconcileStaffPendingTransactions(staff.id);
+    const dateFilter = getDateFilter(period);
 
     const conditions = [eq(transactions.staffId, staff.id)];
+    if (dateFilter) {
+      conditions.push(gte(transactions.createdAt, dateFilter));
+    }
     if (status) {
       conditions.push(eq(transactions.status, status));
     }
@@ -294,9 +310,9 @@ export async function cashierRoutes(app: FastifyInstance) {
       return { data: transaction };
     }
 
-    let paystackData: Awaited<ReturnType<typeof verifyTransaction>>;
+    let chargeState: Awaited<ReturnType<typeof checkPendingCharge>>;
     try {
-      paystackData = await verifyTransaction(transaction.paystackReference);
+      chargeState = await checkPendingCharge(transaction.paystackReference);
     } catch (err) {
       if (err instanceof AppError && err.code === "EXTERNAL_SERVICE_ERROR") {
         const details = err.details as { code?: string } | undefined;
@@ -305,7 +321,7 @@ export async function cashierRoutes(app: FastifyInstance) {
             .update(transactions)
             .set({
               status: "failed",
-              failureReason: "Transaction reference not found on Paystack",
+              failureReason: "Payment request was not found on the provider",
             })
             .where(
               and(eq(transactions.id, txnId), eq(transactions.status, "pending")),
@@ -317,7 +333,8 @@ export async function cashierRoutes(app: FastifyInstance) {
       throw err;
     }
 
-    if (paystackData.status === "success") {
+    if (chargeState.status === "success") {
+      const paystackData = await verifyTransaction(transaction.paystackReference);
       const totalAmountPesewas = paystackData.amount;
       const paystackFeesPesewas = paystackData.fees ?? Math.round(totalAmountPesewas * 0.0195);
       const platformFeesPesewas = Math.round(totalAmountPesewas * 0.0005);
@@ -343,12 +360,20 @@ export async function cashierRoutes(app: FastifyInstance) {
       return { data: updated ?? transaction };
     }
 
-    if (paystackData.status === "failed" || paystackData.status === "abandoned" || paystackData.status === "timeout") {
+    if (
+      chargeState.status === "failed" ||
+      chargeState.status === "abandoned" ||
+      chargeState.status === "timeout"
+    ) {
       const [updated] = await db
         .update(transactions)
         .set({
           status: "failed",
-          failureReason: paystackData.gateway_response ?? paystackData.status,
+          failureReason:
+            chargeState.gateway_response ??
+            chargeState.display_text ??
+            chargeState.message ??
+            chargeState.status,
         })
         .where(
           and(eq(transactions.id, txnId), eq(transactions.status, "pending")),

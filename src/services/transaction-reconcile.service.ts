@@ -3,7 +3,7 @@ import { db } from "../config/database.js";
 import { CHARGE_TIMEOUT_MS } from "../config/charge.js";
 import { transactions } from "../db/schema.js";
 import { AppError } from "../utils/errors.js";
-import { verifyTransaction } from "./paystack.service.js";
+import { checkPendingCharge, verifyTransaction } from "./paystack.service.js";
 
 async function reconcilePendingTransaction(txnId: string) {
   const [transaction] = await db
@@ -13,9 +13,9 @@ async function reconcilePendingTransaction(txnId: string) {
 
   if (!transaction) return;
 
-  let paystackData: Awaited<ReturnType<typeof verifyTransaction>>;
+  let chargeState: Awaited<ReturnType<typeof checkPendingCharge>>;
   try {
-    paystackData = await verifyTransaction(transaction.paystackReference);
+    chargeState = await checkPendingCharge(transaction.paystackReference);
   } catch (err) {
     if (err instanceof AppError && err.code === "EXTERNAL_SERVICE_ERROR") {
       const details = err.details as { code?: string } | undefined;
@@ -24,7 +24,7 @@ async function reconcilePendingTransaction(txnId: string) {
           .update(transactions)
           .set({
             status: "failed",
-            failureReason: "Transaction reference not found on Paystack",
+            failureReason: "Payment request was not found on the provider",
           })
           .where(and(eq(transactions.id, txnId), eq(transactions.status, "pending")));
         return;
@@ -33,7 +33,8 @@ async function reconcilePendingTransaction(txnId: string) {
     throw err;
   }
 
-  if (paystackData.status === "success") {
+  if (chargeState.status === "success") {
+    const paystackData = await verifyTransaction(transaction.paystackReference);
     const totalAmountPesewas = paystackData.amount;
     const paystackFeesPesewas = paystackData.fees ?? Math.round(totalAmountPesewas * 0.0195);
     const platformFeesPesewas = Math.round(totalAmountPesewas * 0.0005);
@@ -56,15 +57,19 @@ async function reconcilePendingTransaction(txnId: string) {
   }
 
   if (
-    paystackData.status === "failed" ||
-    paystackData.status === "abandoned" ||
-    paystackData.status === "timeout"
+    chargeState.status === "failed" ||
+    chargeState.status === "abandoned" ||
+    chargeState.status === "timeout"
   ) {
     await db
       .update(transactions)
       .set({
         status: "failed",
-        failureReason: paystackData.gateway_response ?? paystackData.status,
+        failureReason:
+          chargeState.gateway_response ??
+          chargeState.display_text ??
+          chargeState.message ??
+          chargeState.status,
       })
       .where(and(eq(transactions.id, txnId), eq(transactions.status, "pending")));
     return;
@@ -123,4 +128,3 @@ export async function reconcileStaffPendingTransactions(
 
   await Promise.allSettled(pending.map((p) => reconcilePendingTransaction(p.id)));
 }
-

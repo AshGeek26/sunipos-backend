@@ -48,6 +48,14 @@ export interface PaystackTransactionData {
   display_text?: string;
 }
 
+export interface PaystackChargeStatusData {
+  reference: string;
+  status: string;
+  display_text?: string;
+  gateway_response?: string;
+  message?: string;
+}
+
 interface ChargeResponse {
   reference: string;
   status: string;
@@ -196,4 +204,18 @@ export async function verifyTransaction(
     `/transaction/verify/${encodeURIComponent(reference)}`,
   );
   return res.data;
+}
+
+export async function checkPendingCharge(
+  reference: string,
+): Promise<PaystackChargeStatusData> {
+  const res = await paystackFetch<PaystackChargeStatusData>(
+    `/charge/${encodeURIComponent(reference)}`,
+  );
+  return res.data;
+}
+
+export function isTerminalChargeStatus(status: string | null | undefined) {
+  if (!status) return false;
+  return status === "failed" || status === "abandoned" || status === "timeout";
 }

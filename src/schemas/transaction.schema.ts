@@ -16,6 +16,7 @@ export const submitOtpSchema = z.object({
 export const transactionQuerySchema = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(20),
+  period: z.enum(["today", "week", "month", "all"]).default("all"),
   status: z.enum(["pending", "success", "failed"]).optional(),
   staffId: z.string().uuid().optional(),
   ownerOnly: z.coerce.boolean().optional(),
